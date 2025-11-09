@@ -20,9 +20,10 @@ PCECommunityTokenV9に追加されたVoucherシステムは、Merkle Treeを使�
 function registerVoucherIssuance(
     string memory issuanceId,
     string memory _name,
-    uint256 _claimAmountPerCode,
-    uint256 _claimLimitPerUser,
-    uint256 _initialFundsRawAmount,
+    uint256 _amountPerClaim,
+    uint256 _countLimitPerUser,
+    uint256 _totalAmountLimit,
+    uint256 _initialFunds,
     uint256 _startTime,
     uint256 _endTime,
     bytes32 _merkleRoot
@@ -32,9 +33,10 @@ function registerVoucherIssuance(
 **パラメータ**:
 - `issuanceId`: キャンペーンの一意識別子（例: `voucher_1234567890_abc123`）
 - `_name`: キャンペーン名（例: `campaign-2025-10-27-01-55`）
-- `_claimAmountPerCode`: 1コードあたりのクレーム金額（rawAmount単位）
-- `_claimLimitPerUser`: 1ユーザーあたりのクレーム上限回数
-- `_initialFundsRawAmount`: キャンペーンに預ける初期資金（rawAmount単位）
+- `_amountPerClaim`: 1コードあたりのクレーム金額（displayBalance単位）
+- `_countLimitPerUser`: 1ユーザーあたりのクレーム上限回数
+- `_totalAmountLimit`: 全ユーザー合計のクレーム上限金額（displayBalance単位、0で無制限）
+- `_initialFunds`: キャンペーンに預ける初期資金（displayBalance単位）
 - `_startTime`: 開始時刻（Unixタイムスタンプ、0で即時開始）
 - `_endTime`: 終了時刻（Unixタイムスタンプ、0で無期限）
 - `_merkleRoot`: バウチャーコードのハッシュから生成されたMerkle Root
@@ -49,9 +51,10 @@ const merkleRoot = merkleTree.root;
 await communityToken.registerVoucherIssuance(
     "voucher_1234567890_abc",
     "Spring Campaign 2025",
-    ethers.parseUnits("100", 18), // 100トークン/コード
+    "100", // 100トークン/コード（displayBalance）
     1, // 1人1回まで
-    ethers.parseUnits("11000", 18), // 初期資金: 10コード × (100 + metaFee) × 1.1
+    "10000", // 最大合計10000トークンまで（0で無制限）
+    "11000", // 初期資金: 10コード × 100 × 1.1（displayBalance）
     Math.floor(Date.now() / 1000), // 現在時刻
     Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60, // 30日後
     merkleRoot
@@ -59,9 +62,10 @@ await communityToken.registerVoucherIssuance(
 ```
 
 **注意事項**:
-- 発行者は`_initialFundsRawAmount`分のトークンを持っている必要があります
+- 発行者は`_initialFunds`分のトークンを持っている必要があります
 - トークンはコントラクトに転送され、キャンペーン用にロックされます
-- `initialFundsRawAmount`の推奨計算式: `コード数 × (クレーム金額 + メタトランザクション手数料) × 1.1`
+- `_initialFunds`の推奨計算式: `コード数 × クレーム金額 × 1.1`
+- すべての金額パラメータは displayBalance 単位で指定します（コントラクト内部で rawBalance に変換されます）
 
 ---
 
@@ -97,10 +101,11 @@ await communityToken.claimVoucher(
 **検証ロジック**:
 1. キャンペーンが有効か（`isActive == true`）
 2. 現在時刻が開始〜終了時刻の範囲内か
-3. Merkle Proofが正しいか（`MerkleProof.verify(proof, merkleRoot, keccak256(code))`）
-4. コードが未使用か
-5. ユーザーのクレーム回数が上限以下か
-6. 残高が十分か
+3. ユーザーのクレーム回数が上限以下か（`claimLimitPerUser`）
+4. 残高が十分か
+5. 合計クレーム金額が上限以下か（`maxTotalClaimAmount`、0の場合は無制限）
+6. Merkle Proofが正しいか（`MerkleProof.verify(proof, merkleRoot, keccak256(code))`）
+7. コードが未使用か
 
 **イベント**:
 ```solidity
@@ -114,39 +119,139 @@ event VoucherClaimed(
 
 ---
 
-### 3. getVoucherIssuance
+### 3. canClaimVoucher
 
-キャンペーン情報を取得します。
+クレーム可否を事前チェックします（view関数）。
 
 ```solidity
-function getVoucherIssuance(string memory issuanceId)
+function canClaimVoucher(
+    string memory issuanceId,
+    string memory code,
+    bytes32[] calldata proof,
+    address claimer
+) external view returns (bool, uint8)
+```
+
+**パラメータ**:
+- `issuanceId`: キャンペーンID
+- `code`: バウチャーコード
+- `proof`: Merkle Proof
+- `claimer`: クレームするユーザーのアドレス
+
+**戻り値**:
+- `bool`: クレーム可能かどうか
+- `uint8`: エラーコード（0の場合はエラーなし）
+
+**エラーコード一覧**:
+```javascript
+ERROR_NONE = 0                  // エラーなし
+ERROR_ISSUANCE_NOT_FOUND = 1    // キャンペーンが存在しない
+ERROR_ISSUANCE_NOT_ACTIVE = 2   // キャンペーンが無効化されている
+ERROR_NOT_STARTED = 3           // まだ開始していない
+ERROR_ALREADY_ENDED = 4         // 既に終了している
+ERROR_CLAIM_LIMIT_REACHED = 5   // ユーザーのクレーム上限到達
+ERROR_INSUFFICIENT_FUNDS = 6    // 残高不足
+ERROR_MAX_TOTAL_EXCEEDED = 7    // 合計クレーム上限到達
+ERROR_INVALID_PROOF = 8         // Merkle Proofが無効
+ERROR_CODE_ALREADY_USED = 9     // コードが既に使用済み
+```
+
+**使用例**:
+```javascript
+const code = "CODE-1234";
+const proof = generateMerkleProof(leaves, code);
+const claimer = await signer.getAddress();
+
+const [canClaim, errorCode] = await communityToken.canClaimVoucher(
+    "voucher_1234567890_abc",
+    code,
+    proof,
+    claimer
+);
+
+if (canClaim) {
+    console.log("Claim is possible!");
+    // 実際のクレーム処理を実行
+    await communityToken.claimVoucher("voucher_1234567890_abc", code, proof);
+} else {
+    console.error("Cannot claim. Error code:", errorCode);
+    // エラーコードに応じた処理
+    switch(errorCode) {
+        case 1: console.error("Campaign not found"); break;
+        case 2: console.error("Campaign is inactive"); break;
+        case 3: console.error("Campaign not started yet"); break;
+        case 4: console.error("Campaign already ended"); break;
+        case 5: console.error("Claim limit reached"); break;
+        case 6: console.error("Insufficient funds"); break;
+        case 7: console.error("Max total claim amount exceeded"); break;
+        case 8: console.error("Invalid Merkle proof"); break;
+        case 9: console.error("Code already used"); break;
+    }
+}
+```
+
+**注意**: クレーム金額は自動的にキャンペーンの `claimAmountPerCode` が使用されるため、パラメータとして渡す必要はありません。
+
+---
+
+### 4. getVoucherIssuanceInfo
+
+キャンペーン情報を取得します（残高情報を含む）。
+
+```solidity
+function getVoucherIssuanceInfo(string memory issuanceId)
     external
     view
     returns (
         string memory issuanceId,
         address owner,
         string memory name,
-        uint256 claimAmountPerCode,
-        uint256 claimLimitPerUser,
+        uint256 amountPerClaim,
+        uint256 countLimitPerUser,
+        uint256 totalAmountLimit,
         uint256 startTime,
         uint256 endTime,
         bytes32 merkleRoot,
-        bool isActive
+        bool isActive,
+        uint256 remainingAmount,
+        uint256 claimedAmount,
+        uint256 claimedDisplayAmount,
+        uint256 totalClaimCount
     )
 ```
 
+**戻り値**:
+- `issuanceId`: キャンペーンID
+- `owner`: キャンペーンのオーナーアドレス
+- `name`: キャンペーン名
+- `amountPerClaim`: 1コードあたりのクレーム金額（displayBalance単位）
+- `countLimitPerUser`: 1ユーザーあたりのクレーム上限回数
+- `totalAmountLimit`: 全ユーザー合計のクレーム上限金額（displayBalance単位）
+- `startTime`: 開始時刻（Unixタイムスタンプ）
+- `endTime`: 終了時刻（Unixタイムスタンプ）
+- `merkleRoot`: Merkle Root
+- `isActive`: キャンペーンが有効かどうか
+- `remainingAmount`: 残り資金（displayBalance単位）
+- `claimedAmount`: クレーム済み金額（displayBalance単位）
+- `claimedDisplayAmount`: クレーム済みの displayBalance 合計
+- `totalClaimCount`: 総クレーム回数
+
 **使用例**:
 ```javascript
-const issuance = await communityToken.getVoucherIssuance("voucher_1234567890_abc");
+const issuance = await communityToken.getVoucherIssuanceInfo("voucher_1234567890_abc");
 console.log("Campaign name:", issuance.name);
-console.log("Claim amount:", ethers.formatUnits(issuance.claimAmountPerCode, 18));
+console.log("Claim amount:", issuance.amountPerClaim.toString());
+console.log("Total amount limit:", issuance.totalAmountLimit.toString());
 console.log("Merkle root:", issuance.merkleRoot);
 console.log("Active:", issuance.isActive);
+console.log("Remaining amount:", issuance.remainingAmount.toString());
+console.log("Claimed amount:", issuance.claimedAmount.toString());
+console.log("Total claim count:", issuance.totalClaimCount.toString());
 ```
 
 ---
 
-### 4. getVoucherIssuanceIds
+### 5. getVoucherIssuanceIds
 
 すべてのキャンペーンIDを取得します。
 
@@ -160,40 +265,10 @@ const ids = await communityToken.getVoucherIssuanceIds();
 console.log("Total campaigns:", ids.length);
 
 for (const id of ids) {
-    const issuance = await communityToken.getVoucherIssuance(id);
+    const issuance = await communityToken.getVoucherIssuanceInfo(id);
     console.log(`${id}: ${issuance.name}`);
 }
 ```
-
----
-
-### 5. getVoucherFundsInfo
-
-キャンペーンの資金情報を取得します。
-
-```solidity
-function getVoucherFundsInfo(string memory issuanceId)
-    external
-    view
-    returns (uint256 remainingAmount, uint256 claimedAmount)
-```
-
-**戻り値**:
-- `remainingAmount`: 残り資金（displayBalance単位、decimals適用済み）
-- `claimedAmount`: クレーム済み金額（displayBalance単位）
-
-**使用例**:
-```javascript
-const [remaining, claimed] = await communityToken.getVoucherFundsInfo("voucher_1234567890_abc");
-console.log("Remaining:", remaining.toString());
-console.log("Claimed:", claimed.toString());
-
-// Initial funds = remaining + claimed
-const initialFunds = remaining + claimed;
-console.log("Initial funds:", initialFunds.toString());
-```
-
-**注意**: 戻り値は`rawBalance`から`displayBalance`に変換済みです（`rawBalanceToDisplayBalance()`を使用）
 
 ---
 
@@ -202,26 +277,25 @@ console.log("Initial funds:", initialFunds.toString());
 キャンペーンに資金を追加します（オーナーのみ）。
 
 ```solidity
-function addVoucherFunds(string memory issuanceId, uint256 rawAmount) external
+function addVoucherFunds(string memory issuanceId, uint256 amount) external
 ```
 
 **パラメータ**:
 - `issuanceId`: キャンペーンID
-- `rawAmount`: 追加する金額（rawAmount単位）
+- `amount`: 追加する金額（displayBalance単位）
 
 **使用例**:
 ```javascript
 // 1000トークンを追加
-const decimals = await communityToken.decimals();
-const rawAmount = ethers.parseUnits("1000", decimals);
-
-await communityToken.addVoucherFunds("voucher_1234567890_abc", rawAmount);
+await communityToken.addVoucherFunds("voucher_1234567890_abc", "1000");
 ```
 
 **イベント**:
 ```solidity
 event VoucherFundsAdded(string indexed issuanceId, uint256 rawAmount);
 ```
+
+**注意**: パラメータは displayBalance 単位で指定しますが、イベントでは rawAmount が発行されます。
 
 ---
 
@@ -230,20 +304,17 @@ event VoucherFundsAdded(string indexed issuanceId, uint256 rawAmount);
 キャンペーンから資金を引き出します（オーナーのみ）。
 
 ```solidity
-function withdrawVoucherFunds(string memory issuanceId, uint256 rawAmount) external
+function withdrawVoucherFunds(string memory issuanceId, uint256 amount) external
 ```
 
 **パラメータ**:
 - `issuanceId`: キャンペーンID
-- `rawAmount`: 引き出す金額（rawAmount単位）
+- `amount`: 引き出す金額（displayBalance単位）
 
 **使用例**:
 ```javascript
 // 500トークンを引き出し
-const decimals = await communityToken.decimals();
-const rawAmount = ethers.parseUnits("500", decimals);
-
-await communityToken.withdrawVoucherFunds("voucher_1234567890_abc", rawAmount);
+await communityToken.withdrawVoucherFunds("voucher_1234567890_abc", "500");
 ```
 
 **制約**:
@@ -253,6 +324,8 @@ await communityToken.withdrawVoucherFunds("voucher_1234567890_abc", rawAmount);
 ```solidity
 event VoucherFundsWithdrawn(string indexed issuanceId, uint256 rawAmount);
 ```
+
+**注意**: パラメータは displayBalance 単位で指定しますが、イベントでは rawAmount が発行されます。
 
 ---
 
@@ -449,8 +522,9 @@ event VoucherIssuanceRegistered(
     string issuanceId,
     address indexed owner,
     string name,
-    uint256 claimAmountPerCode,
-    uint256 claimLimitPerUser,
+    uint256 amountPerClaim,
+    uint256 countLimitPerUser,
+    uint256 totalAmountLimit,
     uint256 initialFundsRawAmount,
     uint256 startTime,
     uint256 endTime,
@@ -478,6 +552,10 @@ event VoucherIssuanceTerminated(
     string indexed issuanceId
 );
 ```
+
+**注意**:
+- VoucherIssuanceRegistered イベントには `totalAmountLimit` フィールドが含まれます
+- `amountPerClaim` と `totalAmountLimit` は displayBalance 単位、`initialFundsRawAmount` は rawAmount 単位です
 
 ---
 
